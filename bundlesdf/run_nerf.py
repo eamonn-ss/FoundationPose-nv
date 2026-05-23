@@ -5,7 +5,10 @@
 # and any modifications thereto.  Any use, reproduction, disclosure or
 # distribution of this software and related documentation without an express
 # license agreement from NVIDIA CORPORATION is strictly prohibited.
-
+"""
+基于 NeRF（神经辐射场）进行三维物体重建 的完整框架，支持 YCBV 和 LINEMOD 数据集。
+它从多张参考视角图像中提取颜色、深度、掩码等信息，并通过 NeRF 学习该物体的三维几何与纹理，最后导出纹理 mesh。
+"""
 
 from nerf_runner import *
 code_dir = os.path.dirname(os.path.realpath(__file__))
@@ -16,6 +19,11 @@ import yaml,argparse
 
 
 def run_neural_object_field(cfg, K, rgbs, depths, masks, cam_in_obs, debug=0, save_dir='/home/bowen/debug/foundationpose_bundlesdf'):
+  """
+  输入为多张图像 + 深度 + 掩码 + 位姿，运行 NeRF，并输出带纹理 mesh。
+  """
+  # 将图像、深度、掩码转换为数组
+  # 转换相机位姿为 OpenGL 坐标系（glcam_in_obs）
   rgbs = np.asarray(rgbs)
   depths = np.asarray(depths)
   masks = np.asarray(masks)
@@ -28,6 +36,8 @@ def run_neural_object_field(cfg, K, rgbs, depths, masks, cam_in_obs, debug=0, sa
   for i,rgb in enumerate(rgbs):
     imageio.imwrite(f'{save_dir}/rgb_{i:07d}.png', rgb)
 
+  # 计算整个场景的尺度（scale factor）和平移（translation）
+  # 得到体素点云的归一化结果，用于构建 octree 或优化采样空间
   sc_factor,translation,pcd_real_scale, pcd_normalized = compute_scene_bounds(None,glcam_in_obs, K, use_mask=True,base_dir=save_dir,rgbs=rgbs,depths=depths,masks=masks, eps=cfg['dbscan_eps'], min_samples=cfg['dbscan_eps_min_samples'])
   cfg['sc_factor'] = sc_factor
   cfg['translation'] = translation
@@ -35,18 +45,23 @@ def run_neural_object_field(cfg, K, rgbs, depths, masks, cam_in_obs, debug=0, sa
   o3d.io.write_point_cloud(f'{save_dir}/pcd_normalized.ply', pcd_normalized)
 
   rgbs_, depths_, masks_, normal_maps,poses = preprocess_data(rgbs, depths, masks,normal_maps=None,poses=glcam_in_obs,sc_factor=cfg['sc_factor'],translation=cfg['translation'])
-
+  # 创建 NeRF 实例并训练
   nerf = NerfRunner(cfg, rgbs_, depths_, masks_, normal_maps=None, poses=poses, K=K, occ_masks=None, build_octree_pcd=pcd_normalized)
   nerf.train()
-
+  # 提取重建好的等值面网格（Marching Cubes）
+  #将训练图像信息投影到 mesh 表面生成纹理贴图
   mesh = nerf.extract_mesh(isolevel=0,voxel_size=cfg['mesh_resolution'])
   mesh = nerf.mesh_texture_from_train_images(mesh, rgbs_raw=rgbs, tex_res=1028)
+  # 对位姿和 mesh 坐标进行世界坐标系校正，使其与原始尺度对齐
   optimized_cvcam_in_obs,offset = get_optimized_poses_in_real_world(poses,nerf.models['pose_array'],cfg['sc_factor'],cfg['translation'])
   mesh = mesh_to_real_world(mesh, pose_offset=offset, translation=nerf.cfg['translation'], sc_factor=nerf.cfg['sc_factor'])
   return mesh
 
 
 def run_one_ob(base_dir, cfg, use_refined_mask=False):
+  """
+  负责加载一个物体的图像序列、深度图、掩码、相机位姿，并调用 run_neural_object_field() 执行重建。
+  """
   save_dir = f'{base_dir}/nerf'
   os.system(f'rm -rf {save_dir} && mkdir -p {save_dir}')
   with open(f'{base_dir}/select_frames.yml','r') as ff:
@@ -57,6 +72,9 @@ def run_one_ob(base_dir, cfg, use_refined_mask=False):
   cam_in_obs = []
   color_files = sorted(glob.glob(f'{base_dir}/rgb/*.png'))
   K = np.loadtxt(f'{base_dir}/K.txt')
+  """
+  加载每张图片的 RGB、深度图（以毫米计，需除以 1e3）、掩码和对应位姿（4×4矩阵）
+  """
   for i,color_file in enumerate(color_files):
     rgb = imageio.imread(color_file)
     depth = cv2.imread(color_file.replace('rgb','depth_enhanced'), -1)/1e3

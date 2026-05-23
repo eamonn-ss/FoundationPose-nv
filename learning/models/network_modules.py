@@ -24,7 +24,7 @@ from Utils import *
 class ConvBN(nn.Module):
     def __init__(self, C_in, C_out, kernel_size=3, stride=1, groups=1, bias=True,dilation=1,):
         super().__init__()
-        padding = (kernel_size - 1) // 2
+        padding = (kernel_size - 1) // 2 # 为了保证输入输出尺寸一致（等长 padding），尤其在 stride=1 时，保证“same padding”（卷积后图像尺寸不变）
         self.net = nn.Sequential(
             nn.Conv2d(C_in, C_out, kernel_size, stride, padding, groups=groups, bias=bias,dilation=dilation),
             nn.BatchNorm2d(C_out),
@@ -113,21 +113,28 @@ class ResnetBasicBlock(nn.Module):
 
 
 class PositionalEmbedding(nn.Module):
+  """
+  正余弦位置编码（sinusoidal positional encoding）
+  """
   def __init__(self, d_model, max_len=512):
     super().__init__()
 
     # Compute the positional encodings once in log space.
     pe = torch.zeros(max_len, d_model).float()
-    pe.require_grad = False
+    pe.require_grad = False # 不参与训练（不是 nn.Parameter）
+    # position：0 到 max_len-1 的位置索引
 
+    # div_term：控制每个维度的编码频率，从低频 → 高频变化（指数尺度）
     position = torch.arange(0, max_len).float().unsqueeze(1)  #(N,1)
     div_term = (torch.arange(0, d_model, 2).float() * -(math.log(10000.0) / d_model)).exp()[None]
-
+    # 第偶数维（0,2,4...）：用 sin 编码
+    # 第奇数维（1,3,5...）：用 cos 编码
+    # 每个位置有独特的编码向量,不同位置之间编码可区分,任意位置之间的相对偏移是可感知的（关键！）
     pe[:, 0::2] = torch.sin(position * div_term)  #(N, d_model/2)
     pe[:, 1::2] = torch.cos(position * div_term)
 
-    pe = pe.unsqueeze(0)
-    self.register_buffer('pe', pe)  #(1, max_len, D)
+    pe = pe.unsqueeze(0) # 为了匹配输入维度 [B, N, D]，这里加一个 batch 维
+    self.register_buffer('pe', pe)  #(1, max_len, D),register_buffer 会将 pe 注册为模型状态的一部分（不会训练但可保存）
 
 
   def forward(self, x):
@@ -135,4 +142,11 @@ class PositionalEmbedding(nn.Module):
     @x: (B,N,D)
     '''
     return x + self.pe[:, :x.size(1)]
-
+"""
+| 维度含义       | 解释                           |
+|----------------|--------------------------------|
+| max_len        | 支持的最大序列长度             |
+| d_model        | 每个位置的 embedding 维度       |
+| pe             | 正余弦生成的位置编码表         |
+| self.pe[:, :N] | 当前 batch 使用的前 N 个位置编码 |"
+"""

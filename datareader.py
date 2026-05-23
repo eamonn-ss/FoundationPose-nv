@@ -6,14 +6,24 @@
 # distribution of this software and related documentation without an express
 # license agreement from NVIDIA CORPORATION is strictly prohibited.
 
+"""
+BOP（Benchmark for 6D Object Pose Estimation）是一个 6D目标姿态估计的标准基准测试，用于评估计算机视觉算法在 物体位姿估计 任务中的表现。
+该基准测试提供了多个不同的 现实世界数据集，涵盖了各种 光照、遮挡、背景干扰等复杂情况，以测试算法的鲁棒性。
 
+BOP 使用的主要评测指标包括：
+
+ADD (Average Distance of Model Points)：计算物体模型在 估计位姿 和 真实位姿 下的点云之间的距离。
+ADI (Average Distance of Indistinguishable Model Points)：适用于对称物体，计算所有可能匹配点的最小平均距离。
+mAP (Mean Average Precision)：衡量不同阈值下的检测准确率。
+评测要求算法在 复杂遮挡、光照变化、不同相机参数 等挑战环境下保持鲁棒性。
+"""
 from Utils import *
 import json,os,sys
 
 
-BOP_LIST = ['lmo','tless','ycbv','hb','tudl','icbin','itodd']
-BOP_DIR = os.getenv('BOP_DIR')
-
+BOP_LIST = ['lmo','tless','ycbv','hb','tudl','icbin','itodd'] # 存储所有支持的数据集名称，这些数据集是BOP基准测试数据集的一部分。
+BOP_DIR = os.getenv('BOP_DIR') # 获取环境变量 BOP_DIR，该变量应该指向BOP数据集所在的根目录。
+# np.inf 表示默认不做远剪裁（远平面裁剪）
 def get_bop_reader(video_dir, zfar=np.inf):
   if 'ycbv' in video_dir or 'YCB' in video_dir:
     return YcbVideoReader(video_dir, zfar=zfar)
@@ -32,10 +42,10 @@ def get_bop_reader(video_dir, zfar=np.inf):
   else:
     raise RuntimeError
 
-
+# 返回给定 dataset（数据集名称）对应的 测试集文件夹路径 列表。
 def get_bop_video_dirs(dataset):
   if dataset=='ycbv':
-    video_dirs = sorted(glob.glob(f'{BOP_DIR}/ycbv/test/*'))
+    video_dirs = sorted(glob.glob(f'{BOP_DIR}/ycbv/test/*')) # 如果 dataset 是 ycbv，则在 BOP_DIR/ycbv/test/ 目录下查找所有子目录，并按 字母顺序排序。
   elif dataset=='lmo':
     video_dirs = sorted(glob.glob(f'{BOP_DIR}/lmo/lmo_test_bop19/test/*'))
   elif dataset=='tless':
@@ -53,29 +63,42 @@ def get_bop_video_dirs(dataset):
   return video_dirs
 
 
-
+"""
+读取和解析 YCB-Video 数据集，用于6D目标姿态估计任务。该类负责加载颜色图像（RGB）、深度图、掩码（mask）、真值位姿（GT pose）等数据，并提供相应的接口以便后续处理
+"""
 class YcbineoatReader:
   def __init__(self,video_dir, downscale=1, shorter_side=None, zfar=np.inf):
+    """
+    video_dir：YCB-Video 数据集的 某个视频序列的路径。
+    downscale=1：图像缩放因子，默认不缩放。
+    shorter_side=None：可以设定最短边的长度，如果设定，则 downscale 会被计算出来。
+    zfar=np.inf：最大深度值（默认无限远）。
+    """
     self.video_dir = video_dir
     self.downscale = downscale
     self.zfar = zfar
-    self.color_files = sorted(glob.glob(f"{self.video_dir}/rgb/*.png"))
-    self.K = np.loadtxt(f'{video_dir}/cam_K.txt').reshape(3,3)
+    self.color_files = sorted(glob.glob(f"{self.video_dir}/rgb/*.png")) # 读取RGB图像路径并排序
+    self.K = np.loadtxt(f'{video_dir}/cam_K.txt').reshape(3,3) # 取 相机内参矩阵 K，文件 cam_K.txt 存储了3×3的内参矩阵。
+    #  解析图像编号,提取RGB图像的 文件名编号 '/path/to/video/rgb/000001.png'  →  '000001'
     self.id_strs = []
     for color_file in self.color_files:
       id_str = os.path.basename(color_file).replace('.png','')
       self.id_strs.append(id_str)
-    self.H,self.W = cv2.imread(self.color_files[0]).shape[:2]
-
+    self.H,self.W = cv2.imread(self.color_files[0]).shape[:2] # 读取第一张RGB图像，获取其 高度（H）和宽度（W）。
+    # 如果提供了 shorter_side（目标短边长度），则计算 downscale,确保图像在 保持纵横比的前提下缩放
     if shorter_side is not None:
       self.downscale = shorter_side/min(self.H, self.W)
-
+    # 计算缩放后的 新图像尺寸（H, W）
     self.H = int(self.H*self.downscale)
     self.W = int(self.W*self.downscale)
+    # 相机内参 K 也要缩放
     self.K[:2] *= self.downscale
-
+    # 读取 GT Pose 真值位姿,读取 真值位姿（Ground Truth Pose）的 .txt 文件。
     self.gt_pose_files = sorted(glob.glob(f'{self.video_dir}/annotated_poses/*'))
-
+    """
+    这个字典用于 映射视频名称到物体类别。
+    YCB-Video 数据集的物体名称 以 021_bleach_cleanser 这样的格式存储。
+    """
     self.videoname_to_object = {
       'bleach0': "021_bleach_cleanser",
       'bleach_hard_00_03_chaitanya': "021_bleach_cleanser",
@@ -88,13 +111,15 @@ class YcbineoatReader:
       'tomato_soup_can_yalehand0': '005_tomato_soup_can',
     }
 
-
+  # 获取 视频序列的文件夹名称
   def get_video_name(self):
     return self.video_dir.split('/')[-1]
-
+  # 返回该视频序列的 总帧数（即RGB图像的数量）
   def __len__(self):
     return len(self.color_files)
-
+  # 读取 GT Pose
+  # 取第 i 帧的 真值姿态矩阵（4×4变换矩阵）。
+  # 如果文件不存在，返回 None 并打印日志。
   def get_gt_pose(self,i):
     try:
       pose = np.loadtxt(self.gt_pose_files[i]).reshape(4,4)
@@ -103,12 +128,12 @@ class YcbineoatReader:
       logging.info("GT pose not found, return None")
       return None
 
-
+  # 读取 RGB 图像，读取第 i 帧的 RGB 图像，裁剪到指定尺寸。
   def get_color(self,i):
     color = imageio.imread(self.color_files[i])[...,:3]
     color = cv2.resize(color, (self.W,self.H), interpolation=cv2.INTER_NEAREST)
     return color
-
+  # 读取掩码（Mask）,如果是 三通道，取 非空通道 作为掩码
   def get_mask(self,i):
     mask = cv2.imread(self.color_files[i].replace('rgb','masks'),-1)
     if len(mask.shape)==3:
@@ -118,19 +143,19 @@ class YcbineoatReader:
           break
     mask = cv2.resize(mask, (self.W,self.H), interpolation=cv2.INTER_NEAREST).astype(bool).astype(np.uint8)
     return mask
-
+  # 读取 深度图，转换为 以米为单位 的浮点数。
   def get_depth(self,i):
     depth = cv2.imread(self.color_files[i].replace('rgb','depth'),-1)/1e3
     depth = cv2.resize(depth, (self.W,self.H), interpolation=cv2.INTER_NEAREST)
     depth[(depth<0.001) | (depth>=self.zfar)] = 0
     return depth
 
-
+  # 利用 depth2xyzmap() 将深度图转换为 3D 点云
   def get_xyz_map(self,i):
     depth = self.get_depth(i)
     xyz_map = depth2xyzmap(depth, self.K)
     return xyz_map
-
+  # 读取 手部遮挡掩码
   def get_occ_mask(self,i):
     hand_mask_file = self.color_files[i].replace('rgb','masks_hand')
     occ_mask = np.zeros((self.H,self.W), dtype=bool)
@@ -144,7 +169,7 @@ class YcbineoatReader:
     occ_mask = cv2.resize(occ_mask, (self.W,self.H), interpolation=cv2.INTER_NEAREST)
 
     return occ_mask.astype(np.uint8)
-
+  # 读取 真实物体的3D网格模型
   def get_gt_mesh(self):
     ob_name = self.videoname_to_object[self.get_video_name()]
     YCB_VIDEO_DIR = os.getenv('YCB_VIDEO_DIR')
@@ -398,7 +423,26 @@ class LinemodOcclusionReader(BopBaseReader):
 
 
 class LinemodReader(LinemodOcclusionReader):
+  """
+  这是对 LinemodOcclusionReader 的子类扩展，说明继承了基本的读取功能（如读取RGB、深度、GT pose等），在此基础上添加：
+
+  数据集划分读取（train/test）
+
+  ob_id过滤
+
+  对称性矩阵加载
+
+  mesh 文件路径管理
+  """
   def __init__(self, base_dir='/mnt/9a72c439-d0a7-45e8-8d20-d7a235d02763/DATASET/LINEMOD/lm_test_all/test/000001', zfar=np.inf, split=None):
+    """
+    参数说明：
+    base_dir：当前物体目录，比如 000001 的测试路径
+
+    zfar：远平面，用于渲染深度等（透视投影）
+
+    split：是否使用划分（如 'train' 或 'test'）
+    """
     super().__init__(base_dir, zfar=zfar)
     self.dataset_name = 'lm'
     if split is not None:  # train/test
@@ -409,12 +453,25 @@ class LinemodReader(LinemodOcclusionReader):
         id = int(line)
         self.color_files.append(f'{self.base_dir}/rgb/{id:06d}.png')
       self.make_id_strs()
+    # LINEMOD 数据集中物体编号为 1~15，这里排除了 bowl (7) 和 mug (3)。
 
+    # 最终保留的物体 id 为：[1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15]
     self.ob_ids = np.setdiff1d(np.arange(1,16), np.array([7,3])).tolist()  # Exclude bowl and mug
-    self.load_symmetry_tfs()
+    self.load_symmetry_tfs() # 这一步会在内部读取每个 ob_id 的对称性信息（比如 180 度旋转后仍然等价的物体），通常用于姿态估计中的 pose ambiguity 判断。
 
 
   def get_gt_mesh_file(self, ob_id):
+    """
+    向上寻找 GT mesh 文件的路径：
+
+    从当前路径开始逐层向上查找 lm_models/
+
+    找到后，拼接 obj_{ob_id:06d}.ply 为模型路径
+
+    返回最终 .ply 网格路径
+
+    用于加载 Ground Truth 模型。
+    """
     root = self.base_dir
     while 1:
       if os.path.exists(f'{root}/lm_models'):
@@ -426,6 +483,7 @@ class LinemodReader(LinemodOcclusionReader):
 
 
   def get_reconstructed_mesh(self, ob_id, ref_view_dir):
+    # 从 ref_view_dir 路径中加载通过多视图重建得到的 mesh
     mesh = trimesh.load(os.path.abspath(f'{ref_view_dir}/ob_{ob_id:07d}/model/model.obj'))
     return mesh
 

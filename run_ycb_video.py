@@ -17,6 +17,13 @@ import yaml
 
 
 def get_mask(reader, i_frame, ob_id, detect_type):
+  """
+  从原始掩码中找出所有 mask > 0 的像素（即物体区域）
+
+  计算该区域的 最小外接矩形 (bounding box)
+
+  返回该 bounding box 区域对应的掩码 valid，其余区域为 False
+  """
   if detect_type=='box':
     mask = reader.get_mask(i_frame, ob_id)
     H,W = mask.shape[:2]
@@ -101,7 +108,13 @@ def run_pose_estimation():
     else:
       mesh = reader_tmp.get_gt_mesh(ob_id)
     symmetry_tfs = reader_tmp.symmetry_tfs[ob_id]
+    """
+    加载当前视频目录
 
+    检查该物体是否出现在这个视频中（使用第一帧判断是否在场景中）
+
+    如果不出现就跳过
+    """
     args = []
     for video_dir in video_dirs:
       reader = YcbVideoReader(video_dir, zfar=1.5)
@@ -109,7 +122,11 @@ def run_pose_estimation():
       if ob_id not in scene_ob_ids:
         continue
       video_id = reader.get_video_id()
+      """
+      只挑选出关键帧 is_keyframe(i)，用于减少计算量。
 
+      将参数打包进 args 列表，每一项都会传入 run_pose_estimation_worker()
+      """
       for i in range(len(reader.color_files)):
         if not reader.is_keyframe(i):
           continue

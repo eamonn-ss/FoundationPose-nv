@@ -5,7 +5,9 @@
 # and any modifications thereto.  Any use, reproduction, disclosure or
 # distribution of this software and related documentation without an express
 # license agreement from NVIDIA CORPORATION is strictly prohibited.
-
+"""
+ LINEMOD 数据集 上运行物体姿态估计（6D位姿）的流程。它将每一帧图像和深度图输入到 FoundationPose 模型中，结合物体掩码和模型网格，输出物体在三维空间中的姿态（4x4变换矩阵）。
+"""
 
 from Utils import *
 import json,uuid,joblib,os,sys
@@ -24,6 +26,17 @@ import yaml
 
 
 def get_mask(reader, i_frame, ob_id, detect_type):
+  """
+  用于获取一帧图像中指定物体的掩码（mask）
+
+  detect_type='mask'：使用 reader 中内置的掩码
+
+  detect_type='box'：获取物体 bounding box 区域（可能用于传统检测框）
+
+  detect_type='detected'：从硬编码路径中读取 CosyPose 生成的掩码图像
+
+  返回的是一个 bool 类型的掩码 valid，表示该物体在图像中的像素位置
+  """
   if detect_type=='box':
     mask = reader.get_mask(i_frame, ob_id)
     H,W = mask.shape[:2]
@@ -88,18 +101,25 @@ def run_pose_estimation_worker(reader, i_frames, est:FoundationPose=None, debug=
 
 
 def run_pose_estimation():
-  wp.force_load(device='cuda')
-  reader_tmp = LinemodReader(f'{opt.linemod_dir}/lm_test_all/test/000002', split=None)
+  wp.force_load(device='cuda') # 加载 warp（可能是warp kernel或者自定义算子）到 CUDA 上。
+  reader_tmp = LinemodReader(f'{opt.linemod_dir}/lm_test_all/test/000002', split=None) # 创建一个临时的 LinemodReader，读取的是 000002 号物体，目的是获取全部物体 ID。
 
   debug = opt.debug
   use_reconstructed_mesh = opt.use_reconstructed_mesh
   debug_dir = opt.debug_dir
 
-  res = NestDict()
-  glctx = dr.RasterizeCudaContext()
-  mesh_tmp = trimesh.primitives.Box(extents=np.ones((3)), transform=np.eye(4)).to_mesh()
+  res = NestDict() # 结果存储字典，支持嵌套结构（多层字典）。
+  glctx = dr.RasterizeCudaContext() # 创建一个 CUDA 上的光栅化上下文，用于渲染对齐等操作。
+  mesh_tmp = trimesh.primitives.Box(extents=np.ones((3)), transform=np.eye(4)).to_mesh() # 临时占位的mesh，用于初始化（真正的 mesh 会在后面 reset_object 中替换）。
   est = FoundationPose(model_pts=mesh_tmp.vertices.copy(), model_normals=mesh_tmp.vertex_normals.copy(), symmetry_tfs=None, mesh=mesh_tmp, scorer=None, refiner=None, glctx=glctx, debug_dir=debug_dir, debug=debug)
+  # 遍历所有物体 ID，逐个进行姿态估计。
+  """
+  use_reconstructed_mesh=1 时，使用重建模型（例如通过多视角重建得到的mesh）
 
+  否则使用 GT 提供的真实mesh
+
+  symmetry_tfs：存储每个物体的对称性变换（如180度旋转仍然是同一个物体）
+  """
   for ob_id in reader_tmp.ob_ids:
     ob_id = int(ob_id)
     if use_reconstructed_mesh:
@@ -109,14 +129,17 @@ def run_pose_estimation():
     symmetry_tfs = reader_tmp.symmetry_tfs[ob_id]
 
     args = []
-
+    """
+    每个物体一个目录，该目录下是多帧的 RGB-D 图像。加载对应的 reader 和视频 ID。
+    """
     video_dir = f'{opt.linemod_dir}/lm_test_all/test/{ob_id:06d}'
     reader = LinemodReader(video_dir, split=None)
     video_id = reader.get_video_id()
+    # 它将当前物体的 mesh 数据加载进 FoundationPose 中，准备进行姿态估计。
     est.reset_object(model_pts=mesh.vertices.copy(), model_normals=mesh.vertex_normals.copy(), symmetry_tfs=symmetry_tfs, mesh=mesh)
 
     for i in range(len(reader.color_files)):
-      args.append((reader, [i], est, debug, ob_id, "cuda:0"))
+      args.append((reader, [i], est, debug, ob_id, "cuda:0")) # 对每一帧图像，构建对应的参数 tuple，后续会传入 run_pose_estimation_worker。
 
     outs = []
     for arg in args:
@@ -134,6 +157,17 @@ def run_pose_estimation():
 
 
 if __name__=='__main__':
+  """
+  --linemod_dir：LINEMOD数据集目录
+
+  --use_reconstructed_mesh：是否使用重建模型
+
+  --ref_view_dir：参考视角目录（如用于多视图重建）
+
+  --debug_dir：输出调试信息的目录
+
+  --debug：调试等级
+  """
   parser = argparse.ArgumentParser()
   code_dir = os.path.dirname(os.path.realpath(__file__))
   parser.add_argument('--linemod_dir', type=str, default="/mnt/9a72c439-d0a7-45e8-8d20-d7a235d02763/DATASET/LINEMOD", help="linemod root dir")

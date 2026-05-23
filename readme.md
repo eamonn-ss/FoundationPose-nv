@@ -160,6 +160,17 @@ Then run the similar command as the model-based version with some small modifica
 python run_ycb_video.py --ycbv_dir /mnt/9a72c439-d0a7-45e8-8d20-d7a235d02763/DATASET/YCB_Video --use_reconstructed_mesh 1 --ref_view_dir /mnt/9a72c439-d0a7-45e8-8d20-d7a235d02763/DATASET/YCB_Video/bowen_addon/ref_views_16
 ```
 
+```bash
+# 1) Run joint tracking and reconstruction. 
+python run_custom.py --mode run_video --video_dir /home/ss/git/BundleSDF/debug/2022-11-18-15-10-24_milk --out_folder /home/ss/git/BundleSDF/debug/bundlesdf_2022-11-18-15-10-24_milk --use_segmenter 1 --use_gui 1 --debug_level 2
+
+# 2) Run global refinement post-processing to refine the mesh
+python run_custom.py --mode global_refine --video_dir /home/ss/git/BundleSDF/debug/2022-11-18-15-10-24_milk --out_folder /home/ss/git/BundleSDF/debug/bundlesdf_2022-11-18-15-10-24_milk   # Change the path to your video_directory
+
+# 3) (Optional) If you want to draw the oriented bounding box to visualize the pose, similar to our demo
+python run_custom.py --mode draw_pose --out_folder /home/ss/git/BundleSDF/debug/bundlesdf_2022-11-18-15-10-24_milk
+
+```
 # Troubleshooting
 
 

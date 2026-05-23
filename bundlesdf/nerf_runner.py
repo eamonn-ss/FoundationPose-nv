@@ -113,6 +113,27 @@ class DataLoader:
 
 class NerfRunner:
   def __init__(self,cfg,images,depths,masks,normal_maps,poses,K,_run=None,occ_masks=None,build_octree_pcd=None):
+    """
+    cfg：配置参数字典。
+
+    images：多帧RGB图像。
+
+    depths：对应的深度图。
+
+    masks：前景/背景掩码。
+
+    normal_maps：法线图。
+
+    poses：每帧相机位姿（世界到相机的变换矩阵）。
+
+    K：相机内参矩阵。
+
+    occ_masks：遮挡掩码（可选）。
+
+    build_octree_pcd：点云对象（通常是 o3d.geometry.PointCloud），用于构建八叉树。
+
+    _run：用于记录运行过程（如用 Sacred 管理实验）。
+    """
     set_seed(0)
     self.cfg = cfg
     self.cfg['tv_loss_weight'] = eval(str(self.cfg['tv_loss_weight']))
@@ -129,7 +150,26 @@ class NerfRunner:
     self.N_iters = self.cfg['n_step']+1
     self.build_octree_pts = np.asarray(build_octree_pcd.points).copy()   # Make it pickable
 
+    """
+    若 down_scale_ratio != 1，将图像、深度、mask 等按该比例缩小，同时更新相机内参 K 的焦距和主点坐标。
+
+    更新掩码膨胀核大小 dilate_mask_size。
+
+    保存缩放比例 self.down_scale 以便后续使用。
+
+    名称	类型	作用	示例值
+    down_scale_ratio	配置参数	控制是否/如何缩放图像	2
+    self.down_scale	实际数值	当前图像与原图的缩放比，用于计算坐标、调整内参等	[0.5, 0.5]
+
+    """
     down_scale_ratio = cfg['down_scale_ratio']
+    # 缩放比例（一个 [scale_w, scale_h] 数组），用于在后续代码中处理坐标变换、重投影、可视化等。
+    """
+    对象名	原始维度（常见）	下采样后维度（示例 down_scale_ratio=2）
+    images	[N, H, W, 3]	[N, H//2, W//2, 3]
+    depths	[N, H, W]	[N, H//2, W//2]
+    masks	[N, H, W]	[N, H//2, W//2]
+    """
     self.down_scale = np.ones((2),dtype=np.float32)
     if down_scale_ratio!=1:
       H,W = images[0].shape[:2]
@@ -143,58 +183,144 @@ class NerfRunner:
       if occ_masks is not None:
         self.occ_masks = occ_masks[:, ::down_scale_ratio, ::down_scale_ratio]
       self.H, self.W = self.images.shape[1:3]
-      self.cfg['dilate_mask_size'] = int(self.cfg['dilate_mask_size']//down_scale_ratio)
+      """
+      dilate_mask_size 是用于对 mask 做膨胀操作的卷积核大小，越大膨胀越多。
 
+      例如原始图像是 1080p，mask 的膨胀核大小设为 9，在缩小图像到 540p 时，如果还用 9 就不合适了（相对图像尺寸变大了）。
+      """
+      self.cfg['dilate_mask_size'] = int(self.cfg['dilate_mask_size']//down_scale_ratio)
+      """
+      K 是相机内参矩阵，需要更新焦距和主点坐标。
+      fx, fy 是焦距（单位：像素）
+
+      cx, cy 是主点位置（单位：像素）
+
+      这些值是基于原始图像尺寸定义的。
+
+      原图尺寸是 1080p，缩小到 540p 时，焦距需要乘以 2，主点坐标需要除以 2。
+
+      图像缩小后，原来的焦距、主点位置也应该按比例缩小。
+
+      这样后续用 K 来生成射线、计算投影才会正确。
+      """
       self.K[0] *= float(self.W)/W
       self.K[1] *= float(self.H)/H
+      # 保存缩放比例，用于后续坐标变换等
       self.down_scale = np.array([float(self.W)/W, float(self.H)/H])
 
     self.H, self.W = self.images[0].shape[:2]
 
     self.octree_m = None
+    """
+    如果开启了 use_octree，调用 self.build_octree() 构建稀疏点云八叉树索引，通常用于深度图去噪、加速空间判断等。
+    """
     if self.cfg['use_octree']:
       self.build_octree()
 
+    """
+    创建 NeRF 模型与优化器
+    create_nerf()：定义 NeRF 网络结构（MLP）。
+
+    create_optimizer()：创建优化器（如 Adam=）。
+    """
     self.create_nerf()
     self.create_optimizer()
 
+    # 启用自动混合精度训练（以提高速度并减少显存占用）。
     self.amp_scaler = torch.cuda.amp.GradScaler(enabled=self.cfg['amp'])
 
     self.global_step = 0
 
     print("sc_factor",self.cfg['sc_factor'])
     print("translation",self.cfg['translation'])
-
+    # 将所有相机位姿转为 GPU 上的 Tensor。
     self.c2w_array = torch.tensor(poses).float().cuda()
 
     self.best_models = None
     self.best_loss = np.inf
 
+    # 射线构建 (make_frame_rays)
+    """
+    对每帧图像，构建其像素对应的射线 rays，包含信息如：
+
+      射线起点、方向；
+
+      深度；
+
+      所属帧 ID；
+
+      是否前景；
+
+      类型信息等。
+    """
     rays_ = []
     for i_mask in range(len(self.masks)):
       rays = self.make_frame_rays(i_mask)
       rays_.append(rays)
     rays = np.concatenate(rays_, axis=0)
 
+    # 射线去噪（基于八叉树点云）
+    """
+    对射线进行 深度去噪处理：
+
+    获取深度在合理范围内（比如 < far）的射线。
+
+    将相机坐标系下的点 pts3d 转为世界坐标系 pts3d_w。
+
+    使用 KD-Tree 查询 pts3d_w 到点云的最近距离。
+
+    若某个点的距离大于阈值 0.02 * sc_factor，认为是噪声：
+
+    将其深度标记为非法（BAD_DEPTH）；
+
+    其类型标记为异常。
+
+    最后仅保留合法射线。
+    """
+    # 如果配置中启用了这个选项，就进入这一段处理流程。
     if self.cfg['denoise_depth_use_octree_cloud']:
       logging.info("denoise cloud")
+      """
+      条件1：mask > 0 → 表示是前景像素（即有效区域）
+
+      条件2：深度值不要太大（在 NeRF 设定的 far 范围内）
+
+      合并两个条件构成筛选掩码 mask
+      """
       mask = (rays[:,self.ray_mask_slice]>0) & (rays[:,self.ray_depth_slice]<=self.cfg['far']*self.cfg['sc_factor'])
+      # 提取出满足条件的射线方向和深度，用来计算射线上的 3D 点。
       rays_dir = rays[mask][:,self.ray_dir_slice]
       rays_depth = rays[mask][:,self.ray_depth_slice]
+      # 计算 3D 点,用射线起点 + 射线方向 × 深度，得到每个像素在相机坐标系下的 3D 点（忽略起点，默认从相机光心出发）。
       pts3d = rays_dir*rays_depth.reshape(-1,1)
+      # 提取出射线所在的帧 ID,：表示每个 3D 点是在哪一帧相机下生成的；
       frame_ids = rays[mask][:,self.ray_frame_id_slice].astype(int)
+      # 计算 3D 点在世界坐标系下的坐标,to_homo(pts3d)：将 3D 点加一维 1，变成齐次坐标；
+      # 用对应相机的姿态矩阵 self.poses[frame_ids] 把相机坐标点变成世界坐标
       pts3d_w = (self.poses[frame_ids]@to_homo(pts3d)[...,None])[:,:3,0]
       logging.info(f"Denoising rays based on octree cloud")
 
+      # 构建 KD-Tree 索引，创建 KD-Tree 来加速最近邻查询
+      # 这里的 self.build_octree_pts 就是点云数据，查询每个 pts3d_w 到 build_octree_pts 中的最近距离 dists
+      # 若某个点离点云太远，说明这条射线很可能是噪声（比如深度预测错误）。
       kdtree = cKDTree(self.build_octree_pts)
+      # 查询 3D 点到点云的最近距离
       dists,indices = kdtree.query(pts3d_w,k=1,workers=-1)
+      # 标记噪声点的深度值，距离大于 0.02 × 缩放因子 的点，被认为是不可信点；
+      # 其类型标记为异常ad_ids 是原始射线数组中需要被标记为“坏射线”的下标。
       bad_mask = dists>0.02*self.cfg['sc_factor']
       bad_ids = np.arange(len(rays))[mask][bad_mask]
+      # 把这些点的深度设置成一个非法值（比如 -1e10）；同时用 ray_type_slice=1 标记为“无效射线”。
       rays[bad_ids,self.ray_depth_slice] = BAD_DEPTH*self.cfg['sc_factor']
       rays[bad_ids, self.ray_type_slice] = 1
+      # 仅保留合法射线
       rays = rays[rays[:,self.ray_type_slice]==0]
       logging.info(f"bad_mask#={bad_mask.sum()}")
 
+    #射线转为 Tensor 并创建 DataLoader
+    #所有有效射线堆叠后转为 GPU Tensor。
+
+    #DataLoader 提供每次训练所需的射线 mini-batch（N_rand 表示 batch size）。
     rays = torch.tensor(rays, dtype=torch.float).cuda()
 
     self.rays = rays
@@ -205,11 +331,27 @@ class NerfRunner:
   def create_nerf(self,device=torch.device("cuda")):
     """Instantiate NeRF's MLP model.
     """
+    # 嵌入器（位置编码器）初始化
+    """
+    调用 get_embedder() 构建位置编码器 embed_fn，用于将 3D 坐标（或其他）进行 Fourier 编码或 hash 编码等。
+
+    input_ch 表示经过编码后的特征维度，用于传给后续 MLP 输入层。
+
+    编码器 embed_fn 被存入 models['embed_fn']。
+    """
     models = {}
     embed_fn, input_ch = get_embedder(self.cfg['multires'], self.cfg, i=self.cfg['i_embed'], octree_m=self.octree_m)
     embed_fn = embed_fn.to(device)
     models['embed_fn'] = embed_fn
 
+    #  方向编码器（view direction embedding）
+    """
+    如果配置启用了 use_viewdirs（启用视角相关渲染，如 NeRF 中颜色依赖 viewing direction）：
+
+    创建另一个嵌入器处理方向向量。
+
+    input_ch_views 表示方向编码后的维度。
+    """
     input_ch_views = 0
     embeddirs_fn = None
     if self.cfg['use_viewdirs']:
@@ -218,11 +360,31 @@ class NerfRunner:
 
     output_ch = 4
     skips = [4]
+    # 创建主模型（coarse NeRF）
+    """
+    使用 NeRFSmall 构建主 MLP 模型（用于 coarse 预测）；
 
+    输入通道数包括：
+
+    input_ch：位置编码后的维度；
+
+    input_ch_views：方向编码维度；
+
+    frame_features：如果每帧有额外的 learnable 特征向量，也会拼接进去。
+
+    geo_feat_dim 表示几何特征维度；
+
+    模型输出是 4 通道（RGB+sigma）。
+    """
     model = NeRFSmall(num_layers=2,hidden_dim=64,geo_feat_dim=15,num_layers_color=3,hidden_dim_color=64,input_ch=input_ch, input_ch_views=input_ch_views+self.cfg['frame_features']).to(device)
     model = model.to(device)
     models['model'] = model
 
+
+    """
+    如果启用了 hierarchical sampling（N_importance > 0），且配置不共享 coarse/fine 模型，
+    就新建一个精细模型 model_fine。和 coarse 模型结构相同。
+    """
     model_fine = None
     if self.cfg['N_importance'] > 0:
       if not self.cfg['share_coarse_fine']:
@@ -230,12 +392,30 @@ class NerfRunner:
     models['model_fine'] = model_fine
 
     # Create feature array
+    # 帧级可学习特征（Feature Array）
+    """
+    如果启用了 frame_features，为每帧图像建立一个 learnable 向量；
+
+    可以用于捕捉每帧的全局上下文、光照等不可观测变化；
+
+    每个帧都会被分配一个 frame_features 维的向量，在前向中拼接进 NeRF 网络。
+    """
     num_training_frames = len(self.images)
     feature_array = None
     if self.cfg['frame_features'] > 0:
       feature_array = FeatureArray(num_training_frames, self.cfg['frame_features']).to(device)
     models['feature_array'] = feature_array
     # Create pose array
+    #  相机位姿优化模块（Pose Array）
+    """
+    若启用了姿态优化（optimize_poses: True），表示输入的相机位姿不准确，希望在训练中一起优化；
+
+    每帧都会拥有一个 learnable pose 参数；
+
+    max_trans 和 max_rot 控制位姿变化范围（常用于防止发散）；
+
+    通常在 SfM/SLAM 数据不准、或合成数据中使用此功能。
+    """
     pose_array = None
     if self.cfg['optimize_poses']:
       pose_array = PoseArray(num_training_frames,max_trans=self.cfg['max_trans']*self.cfg['sc_factor'],max_rot=self.cfg['max_rot']).to(device)
@@ -245,26 +425,30 @@ class NerfRunner:
 
 
   def make_frame_rays(self,frame_id):
+    # 生成所有像素点对应的射线方向（相机坐标系下）
     mask = self.masks[frame_id,...,0].copy()
+    # 拼接各类信息到射线数组中
     rays = get_camera_rays_np(self.H, self.W, self.K)   # [self.H, self.W, 3]  We create rays frame-by-frame to save memory
     rays = np.concatenate([rays, self.images[frame_id]], -1)  # [H, W, 6]
     rays = np.concatenate([rays, self.depths[frame_id]], -1)  # [H, W, 7]
     rays = np.concatenate([rays, self.masks[frame_id]>0], -1)  # [H, W, 8]
+    # 每条射线目前包含：起点、方向、颜色、深度、mask、帧 ID、类型信息等。[x, y, z, r, g, b, depth, mask]
     if self.normal_maps is not None:
       rays = np.concatenate([rays, self.normal_maps[frame_id]], -1)  # [H, W, 11]
-    rays = np.concatenate([rays, frame_id*np.ones(self.depths[frame_id].shape)], -1)  # [H, W, 12]
-    ray_types = np.zeros((self.H,self.W,1))    # 0 is good; 1 is invalid depth (uncertain)
-    invalid_depth = ((self.depths[frame_id,...,0]<self.cfg['near']*self.cfg['sc_factor']) | (self.depths[frame_id,...,0]>self.cfg['far']*self.cfg['sc_factor'])) & (mask>0)
+    rays = np.concatenate([rays, frame_id*np.ones(self.depths[frame_id].shape)], -1)  # [H, W, 12]  # → 帧编号
+    ray_types = np.zeros((self.H,self.W,1))    # 0 is good; 1 is invalid depth (uncertain)  # 默认类型 0（好射线）
+    invalid_depth = ((self.depths[frame_id,...,0]<self.cfg['near']*self.cfg['sc_factor']) | (self.depths[frame_id,...,0]>self.cfg['far']*self.cfg['sc_factor'])) & (mask>0)# 不合法深度设为类型 1
     ray_types[invalid_depth] = 1
     rays = np.concatenate((rays,ray_types), axis=-1)
-    self.ray_dir_slice = [0,1,2]
-    self.ray_rgb_slice = [3,4,5]
-    self.ray_depth_slice = 6
-    self.ray_mask_slice = 7
+    #  设置不同数据在 rays 数组中的切片索引
+    self.ray_dir_slice = [0,1,2] # 射线方向
+    self.ray_rgb_slice = [3,4,5] # RGB
+    self.ray_depth_slice = 6 # 深度
+    self.ray_mask_slice = 7 # mask
     if self.normal_maps is not None:
-      self.ray_normal_slice = [8,9,10]
-      self.ray_frame_id_slice = 11
-      self.ray_type_slice = 12
+      self.ray_normal_slice = [8,9,10]  # 法线（如果有）
+      self.ray_frame_id_slice = 11 # 帧ID
+      self.ray_type_slice = 12  # 射线类型（0=好，1=坏）
     else:
       self.ray_frame_id_slice = 8
       self.ray_type_slice = 9
@@ -272,6 +456,12 @@ class NerfRunner:
     n = rays.shape[-1]
 
     ########## Option2: dilate
+    # 膨胀 mask（扩大前景区域）
+    """
+    用大卷积核膨胀前景区域，使得训练区域更加充分。
+
+    如果有遮挡掩码 occ_masks，将遮挡区域从 mask 中排除。
+    """
     down_scale_ratio = int(self.cfg['down_scale_ratio'])
     if frame_id==0:   #!NOTE first frame ob mask is assumed perfect
       kernel = np.ones((100, 100), np.uint8)
@@ -285,13 +475,16 @@ class NerfRunner:
       if self.occ_masks is not None:
         mask[self.occ_masks[frame_id]>0] = 0
 
-
+    # 若配置中开启，仅保留有合法深度的 mask 区域
     if self.cfg['rays_valid_depth_only']:
       mask[invalid_depth] = 0
 
+    # 从 mask 区域中选出射线
     vs,us = np.where(mask>0)
-    cur_rays = rays[vs,us].reshape(-1,n)
-    cur_rays = cur_rays[cur_rays[:,self.ray_type_slice]==0]
+    cur_rays = rays[vs,us].reshape(-1,n) # 从原数组中提取所有 mask 为 1 的像素对应的射线
+    cur_rays = cur_rays[cur_rays[:,self.ray_type_slice]==0] # 只保留合法深度的射线
+    # 计算每条射线的 near / far，并进一步过滤
+    #这个函数根据相机位姿计算每条射线和场景的交界范围 [near, far]。如果存在 normal_maps，会在 cur_rays 后面增加：
     cur_rays = compute_near_far_and_filter_rays(self.poses[frame_id],cur_rays,self.cfg)
     if self.normal_maps is not None:
       self.ray_near_slice = 13
@@ -299,7 +492,7 @@ class NerfRunner:
     else:
       self.ray_near_slice = 10
       self.ray_far_slice = 11
-
+    # 如果启用了八叉树加速，再进一步过滤掉射线
     if self.cfg['use_octree']:
       rays_o_world = (self.poses[frame_id]@to_homo(np.zeros((len(cur_rays),3))).T).T[:,:3]
       rays_o_world = torch.from_numpy(rays_o_world).cuda().float()
@@ -318,12 +511,28 @@ class NerfRunner:
 
 
   def build_octree(self):
+    """
+    根据稀疏点云（self.build_octree_pts）构建一个 dilated 八叉树（Octree），用于后续射线裁剪、空间加速、深度去噪等操作。
+    """
+    """
+    如果启用了 save_octree_clouds，就把原始点云保存为 .ply 文件，方便可视化；
+
+    同时可通过 _run.add_artifact() 把它记录进实验管理系统（如 Sacred）。
+    """
     if self.cfg['save_octree_clouds']:
       dir = f"{self.cfg['save_dir']}/build_octree_cloud.ply"
       pcd = toOpen3dCloud(self.build_octree_pts)
       o3d.io.write_point_cloud(dir,pcd)
       if self._run is not None:
         self._run.add_artifact(dir)
+    """
+    计算八叉树分辨率（voxel size & level）
+    八叉树是层级结构，每层体素划分粒度不同；
+
+    为保证划分合理，需要计算最大层级 max_level，使得每个 voxel 的大小约为配置的 octree_smallest_voxel_size；
+
+    注意：整个场景被归一化在 [-1, 1]^3 立方体内，所以体素数量 = 2 / voxel_size。
+    """
     pts = torch.tensor(self.build_octree_pts).cuda().float()                   # Must be within [-1,1]
     octree_smallest_voxel_size = self.cfg['octree_smallest_voxel_size']*self.cfg['sc_factor']
     finest_n_voxels = 2.0/octree_smallest_voxel_size
@@ -331,6 +540,22 @@ class NerfRunner:
     octree_smallest_voxel_size = 2.0/(2**max_level)
 
     #################### Dilate
+    # Dilate 扩张点云体素（防止稀疏点被漏掉）
+    """
+    为什么要膨胀？
+    原始点云稀疏，不连续；
+
+    射线裁剪时容易 miss 掉空隙附近；
+
+    膨胀相当于“扩大点云表示区域”
+    扩张目的是：在点云原有的 voxel 坐标上，加入周围 dilate_radius 范围内的邻居 voxel；
+
+    shifts = [-1,0,1]^3 = 27 个方向 → 每次迭代都会把体素坐标膨胀一圈；
+
+    coords = floor((pts + 1) / voxel_size) 把 [-1,1] 映射到 voxel 网格坐标；
+
+    最终膨胀完后，把 voxel 再还原回点坐标 pts = (coords + 0.5) * voxel_size - 1。
+    """
     dilate_radius = int(np.round(self.cfg['octree_dilate_size']/octree_smallest_voxel_size))
     dilate_radius = max(1, dilate_radius)
     logging.info(f"Octree voxel dilate_radius:{dilate_radius}")
@@ -347,7 +572,7 @@ class NerfRunner:
       dilated_coords = torch.unique(dilated_coords,dim=0)
     pts = (dilated_coords+0.5) * octree_smallest_voxel_size - 1
     pts = torch.clip(pts,-1,1)
-
+    #保存膨胀后的点云为 .ply 文件，便于可视化验证。
     if self.cfg['save_octree_clouds']:
       pcd = toOpen3dCloud(pts.data.cpu().numpy())
       dir = f"{self.cfg['save_dir']}/build_octree_cloud_dilated.ply"
@@ -355,7 +580,18 @@ class NerfRunner:
       if self._run is not None:
         self._run.add_artifact(dir)
     ####################
+    # 创建八叉树 OctreeManager
+    """
+    将点云和最大层级作为输入，构建一个 OctreeManager 实例；
 
+    后续可以通过它执行：
+
+    射线裁剪（ray tracing）
+
+    网格可视化（draw）
+
+    查询 voxel 命中情况等操作。
+    """
     assert pts.min()>=-1 and pts.max()<=1
     self.octree_m = OctreeManager(pts, max_level)
 
@@ -367,8 +603,18 @@ class NerfRunner:
         self._run.add_artifact(dir)
     vox_size = self.cfg['octree_raytracing_voxel_size']*self.cfg['sc_factor']
     level = int(np.round(np.log2(2.0/vox_size)))
+    """
+    使用 OctreeManager.draw() 方法生成 .ply 网格模型，表示不同层级的八叉树结构；
+
+    一般导出：
+
+    max_level：八叉树最细层
+
+    ray_tracing_level：用于射线裁剪的层级（由 octree_raytracing_voxel_size 决定）
+    """
     if self.cfg['save_octree_clouds']:
       dir = f"{self.cfg['save_dir']}/octree_boxes_ray_tracing_level.ply"
+      # 保存不同层级下的 octree 可视化
       m = self.octree_m.draw(level=level,method='point')
       m.export(dir)
       if self._run is not None:
@@ -376,17 +622,55 @@ class NerfRunner:
 
 
   def create_optimizer(self):
+    """
+    创建整个 NeRF 系统中所需的优化器（Optimizer），主要使用了 Adam 优化器，并且支持将不同模块的参数设置不同学习率（如姿态优化）。
+    """
+    """
+    self.models 是一个字典，包含：
+
+    NeRF 模型（coarse/fine）
+
+    嵌入器
+
+    帧特征数组 feature_array
+
+    可选的 pose_array
+
+    这里我们把除了 pose_array 以外的所有模块参数收集起来放到 params 里。因为 pose_array 是单独优化的参数模块，需要用不同学习率。
+    """
     params = []
     for k in self.models:
       if self.models[k] is not None and k!='pose_array':
           params += list(self.models[k].parameters())
+    # 构建参数组 param_groups
+    """
+    这一步是给 Adam 优化器传递参数组。
 
+    设置基础参数组名为 "basic"，使用统一学习率 cfg['lrate']。
+    """
     param_groups = [{'name':'basic', 'params':params, 'lr':self.cfg['lrate']}]
+    """
+    为可学习相机姿态设置单独学习率
+
+    如果使用了可优化相机姿态（optimize_poses: True），则将其参数单独作为一个组添加进优化器。
+
+    使用不同学习率 lrate_pose，因为姿态的敏感度和尺度与 MLP 权重不同。
+
+    创建 Adam 优化器；
+
+    超参数：
+
+    betas=(0.9, 0.999)：一阶和二阶动量；
+
+    weight_decay=0：无权重衰减；
+
+    eps=1e-15：防止除 0 的数值稳定项。
+    """
     if self.models['pose_array'] is not None:
       param_groups.append({'name':'pose_array', 'params':self.models['pose_array'].parameters(), 'lr':self.cfg['lrate_pose']})
 
     self.optimizer = torch.optim.Adam(param_groups, betas=(0.9, 0.999),weight_decay=0,eps=1e-15)
-
+    #  保存初始化状态（可用于学习率恢复或权重重置）
     self.param_groups_init = copy.deepcopy(self.optimizer.param_groups)
 
 
@@ -1230,3 +1514,8 @@ class NerfRunner:
 
     mesh.visual = trimesh.visual.texture.TextureVisuals(uv=mesh.visual.uv,image=Image.fromarray(new_texture))
     return mesh
+
+  
+
+  
+  

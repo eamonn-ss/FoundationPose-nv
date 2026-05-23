@@ -64,7 +64,8 @@ to8b = lambda x : (255*np.clip(x,0,1)).astype(np.uint8)
 
 BAD_DEPTH = 99
 BAD_COLOR = 0
-
+# glcam_in_cvcam 是一个 4×4 的坐标变换矩阵，用来把 OpenCV 坐标系下的相机位姿转换为 OpenGL 坐标系下的表示。
+# 两者的 Y 和 Z 轴是反的。要在两者之间切换，必须用一个转换矩阵，形式如下
 glcam_in_cvcam = np.array([[1,0,0,0],
                           [0,-1,0,0],
                           [0,0,-1,0],
@@ -278,14 +279,25 @@ def normalizeRotation(pose):
 
 
 def toOpen3dCloud(points,colors=None,normals=None):
-  cloud = o3d.geometry.PointCloud()
-  cloud.points = o3d.utility.Vector3dVector(points.astype(np.float64))
+  """
+  将点云数据转换为 Open3D 格式，以便进行 3D 可视化和处理
+  输入参数：
+
+  points：N×3 数组，存储 3D 点云坐标 (X, Y, Z)。
+  colors（可选）：N×3 数组，存储 RGB 颜色值，范围 0~255 或 0~1。
+  normals（可选）：N×3 数组，存储 法向量 (Nx, Ny, Nz)，用于光照计算。
+  输出：
+
+  cloud：Open3D 格式的 PointCloud 对象，可用于可视化或计算
+  """
+  cloud = o3d.geometry.PointCloud() # o3d.geometry.PointCloud() 创建一个空点云对象
+  cloud.points = o3d.utility.Vector3dVector(points.astype(np.float64)) # 将 NumPy 数组转换为 Open3D 格式,确保数据类型为 float64
   if colors is not None:
-    if colors.max()>1:
+    if colors.max()>1: # 如果颜色范围是 0~255，则 归一化到 0~1
       colors = colors/255.0
-    cloud.colors = o3d.utility.Vector3dVector(colors.astype(np.float64))
+    cloud.colors = o3d.utility.Vector3dVector(colors.astype(np.float64)) # 转换 NumPy 颜色数组为 Open3D 格式
   if normals is not None:
-    cloud.normals = o3d.utility.Vector3dVector(normals.astype(np.float64))
+    cloud.normals = o3d.utility.Vector3dVector(normals.astype(np.float64)) #  存储法向量信息，用于光照计算和渲染
   return cloud
 
 
@@ -397,9 +409,25 @@ if wp is not None:
 
 
 def depth2xyzmap(depth, K, uvs=None):
-  invalid_mask = (depth<0.001)
-  H,W = depth.shape[:2]
+  """
+  输入参数：
+
+  depth：深度图，形状 (H, W)，存储了每个像素的深度值（即 相机到物体表面的距离，单位通常是 米(m)）。
+  K：相机内参矩阵，形状 (3,3)，用于 将2D像素坐标转换为3D坐标。
+  uvs（可选）：像素坐标 (u,v) 数组，如果提供，则只计算这些点的3D坐标。
+  输出：
+
+  xyz_map：3D坐标图，形状 (H, W, 3)，存储每个像素对应的 (X, Y, Z) 三维坐标。
+  """
+  invalid_mask = (depth<0.001) # invalid_mask 记录 深度值 < 0.001m（即 无效点），这些点在 转换为XYZ坐标时设为零。
+
+  H,W = depth.shape[:2] # 获取深度图的 高度(H) 和 宽度(W)
   if uvs is None:
+    """
+    如果 uvs=None（默认），就自动 生成整个图像的 (u, v) 像素坐标：
+    np.meshgrid() 生成 网格坐标，分别存储 像素的行索引 vs（y 轴） 和 列索引 us（x 轴）。
+    vs.reshape(-1) & us.reshape(-1) 展平为一维数组，方便后续计算。
+    """
     vs,us = np.meshgrid(np.arange(0,H),np.arange(0,W), sparse=False, indexing='ij')
     vs = vs.reshape(-1)
     us = us.reshape(-1)
@@ -407,14 +435,14 @@ def depth2xyzmap(depth, K, uvs=None):
     uvs = uvs.round().astype(int)
     us = uvs[:,0]
     vs = uvs[:,1]
-  zs = depth[vs,us]
-  xs = (us-K[0,2])*zs/K[0,0]
+  zs = depth[vs,us] # zs（Z 坐标）：直接从深度图 depth 读取。
+  xs = (us-K[0,2])*zs/K[0,0] # xs（X 坐标），u：像素坐标（水平），c_x：相机主点（光心）在图像上的横坐标 K[0,2]，f_x：焦距（x方向）K[0,0]，Z：深度值（物体到相机的距离）
   ys = (vs-K[1,2])*zs/K[1,1]
-  pts = np.stack((xs.reshape(-1),ys.reshape(-1),zs.reshape(-1)), 1)  #(N,3)
-  xyz_map = np.zeros((H,W,3), dtype=np.float32)
-  xyz_map[vs,us] = pts
-  xyz_map[invalid_mask] = 0
-  return xyz_map
+  pts = np.stack((xs.reshape(-1),ys.reshape(-1),zs.reshape(-1)), 1)  #(N,3) pts.shape = (N, 3)，每个像素对应的 3D坐标 (X, Y, Z)
+  xyz_map = np.zeros((H,W,3), dtype=np.float32) # xyz_map.shape = (H, W, 3)，存储 所有像素的3D坐标
+  xyz_map[vs,us] = pts # # 赋值
+  xyz_map[invalid_mask] = 0 # 对深度无效的点 (depth < 0.001)，设置为 (0,0,0)，避免异常值影响后续计算
+  return xyz_map # xyz_map 包含每个像素的 3D 世界坐标
 
 
 def depth2xyzmap_batch(depths, Ks, zfar):
@@ -675,21 +703,47 @@ def project_3d_to_2d(pt,K,ob_in_cam):
 def draw_xyz_axis(color, ob_in_cam, scale=0.1, K=np.eye(3), thickness=3, transparency=0,is_input_rgb=False):
   '''
   @color: BGR
+  在2D图像上绘制 3D 坐标轴 (X, Y, Z)，以可视化 物体的空间方向
+  输入参数：
+
+  color：输入图像（H×W×3）。
+  ob_in_cam：物体在相机坐标系中的 4×4 变换矩阵（描述物体的6D姿态）。
+  scale=0.1：坐标轴的缩放比例（轴的长度）。
+  K=np.eye(3)：相机内参矩阵 (3×3)，用于将3D点投影到2D图像。
+  thickness=3：箭头的 线条粗细。
+  transparency=0：坐标轴的透明度（默认不透明）。
+  is_input_rgb=False：是否输入为 RGB 图像（OpenCV 默认 BGR）。
+
   '''
   if is_input_rgb:
-    color = cv2.cvtColor(color,cv2.COLOR_RGB2BGR)
+    color = cv2.cvtColor(color,cv2.COLOR_RGB2BGR) # 如果输入是 RGB，则转换为 OpenCV 默认的 BGR 格式
+  # 定义 单位坐标轴的 3D 齐次坐标（(X, Y, Z, 1)
   xx = np.array([1,0,0,1]).astype(float)
   yy = np.array([0,1,0,1]).astype(float)
   zz = np.array([0,0,1,1]).astype(float)
+  # 缩放坐标轴的长度，scale 控制坐标轴的大小。
   xx[:3] = xx[:3]*scale
   yy[:3] = yy[:3]*scale
   zz[:3] = zz[:3]*scale
-  origin = tuple(project_3d_to_2d(np.array([0,0,0,1]), K, ob_in_cam))
-  xx = tuple(project_3d_to_2d(xx, K, ob_in_cam))
+  # 计算 3D 坐标轴的投影
+  """
+  project_3d_to_2d(pt, K, ob_in_cam) 将3D点投影到2D：
+  计算 pt 在相机坐标系下的位置。
+  通过相机内参 K 计算 像素坐标 (u, v)。
+  例如：物体中心 (0,0,0) 映射到图像上的 (320, 240)。
+  """
+  origin = tuple(project_3d_to_2d(np.array([0,0,0,1]), K, ob_in_cam)) # 原点
+  xx = tuple(project_3d_to_2d(xx, K, ob_in_cam)) # X 轴终点
   yy = tuple(project_3d_to_2d(yy, K, ob_in_cam))
   zz = tuple(project_3d_to_2d(zz, K, ob_in_cam))
-  line_type = cv2.LINE_AA
-  arrow_len = 0
+  line_type = cv2.LINE_AA # # 反锯齿,使线条平滑
+  arrow_len = 0  # # 设为 0，箭头长度默认由 OpenCV 计算
+  """
+  绘制 X 轴（红色）：
+  cv2.arrowedLine(tmp1, origin, xx, color=(0,0,255))
+  计算变更区域：mask = np.linalg.norm(tmp1 - tmp, axis=-1) > 0
+  透明度处理：使用 transparency 控制新旧图像混合。
+  """
   tmp = color.copy()
   tmp1 = tmp.copy()
   tmp1 = cv2.arrowedLine(tmp1, origin, xx, color=(0,0,255), thickness=thickness,line_type=line_type, tipLength=arrow_len)
@@ -705,7 +759,7 @@ def draw_xyz_axis(color, ob_in_cam, scale=0.1, K=np.eye(3), thickness=3, transpa
   tmp[mask] = tmp[mask]*transparency + tmp1[mask]*(1-transparency)
   tmp = tmp.astype(np.uint8)
   if is_input_rgb:
-    tmp = cv2.cvtColor(tmp,cv2.COLOR_BGR2RGB)
+    tmp = cv2.cvtColor(tmp,cv2.COLOR_BGR2RGB) # 如果输入是 RGB （非 OpenCV 默认 BGR），转换回 RGB 格式。
 
   return tmp
 
@@ -714,26 +768,49 @@ def draw_posed_3d_box(K, img, ob_in_cam, bbox, line_color=(0,255,0), linewidth=2
   '''Revised from 6pack dataset/inference_dataset_nocs.py::projection
   @bbox: (2,3) min/max
   @line_color: RGB
+   在2D图像上绘制一个3D边界框，即：
+
+  输入：
+  K：相机内参矩阵 (3×3)，用于将3D点投影到2D。
+  img：输入图像，边界框将在此图像上绘制。
+  ob_in_cam：物体在相机坐标系中的 4×4 变换矩阵，用于将物体的3D边界框转换到相机坐标系。
+  bbox：物体的3D边界框坐标，形状 (2,3)，包含最小 (xmin, ymin, zmin) 和最大 (xmax, ymax, zmax)。
+  line_color=(0,255,0)：边界框的颜色（默认为绿色）。
+  linewidth=2：线条粗细。
   '''
+  # bbox 包含物体的 AABB（轴对齐边界框）
+  """
+  (xmin, ymin, zmin)   (xmax, ymin, zmin)
+  (xmin, ymax, zmin)   (xmax, ymax, zmin)
+  (xmin, ymin, zmax)   (xmax, ymin, zmax)
+  (xmin, ymax, zmax)   (xmax, ymax, zmax)
+
+  """
   min_xyz = bbox.min(axis=0)
   xmin, ymin, zmin = min_xyz
   max_xyz = bbox.max(axis=0)
   xmax, ymax, zmax = max_xyz
-
+  # 计算 3D 线段的投影
   def draw_line3d(start,end,img):
+    """
+    pts = [start, end]（起点 & 终点）。
+    变换 ob_in_cam：
+    to_homo(pts) 将点扩展为齐次坐标 (N, 4)。
+    ob_in_cam @ to_homo(pts).T 将点转换到相机坐标系。
+    """
     pts = np.stack((start,end),axis=0).reshape(-1,3)
-    pts = (ob_in_cam@to_homo(pts).T).T[:,:3]   #(2,3)
-    projected = (K@pts.T).T
+    pts = (ob_in_cam@to_homo(pts).T).T[:,:3]   #(2,3) # 变换到相机坐标系
+    projected = (K@pts.T).T # # (2,3) 投影到 2D
     uv = np.round(projected[:,:2]/projected[:,2].reshape(-1,1)).astype(int)   #(2,2)
     img = cv2.line(img, uv[0].tolist(), uv[1].tolist(), color=line_color, thickness=linewidth, lineType=cv2.LINE_AA)
     return img
-
+  # 绘制 X 方向的 4 条线
   for y in [ymin,ymax]:
     for z in [zmin,zmax]:
       start = np.array([xmin,y,z])
       end = start+np.array([xmax-xmin,0,0])
       img = draw_line3d(start,end,img)
-
+  # 绘制 Y 方向的 4 条线
   for x in [xmin,xmax]:
     for z in [zmin,zmax]:
       start = np.array([x,ymin,z])
